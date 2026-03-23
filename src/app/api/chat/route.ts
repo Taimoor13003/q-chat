@@ -16,6 +16,53 @@ const neo4jDriver = neo4j.driver(
   },
 );
 
+let fullTextIndexesEnsured = false;
+
+function escapeLuceneTerm(term: string): string {
+  return term.replace(/[+\-!(){}\[\]^"~*?:\\/]/g, " ").trim();
+}
+
+function expandTopicKeywords(keywords: string[]): string[] {
+  const set = new Set(keywords.map((k) => k.toLowerCase()));
+  const hasEndTimes = set.has("end") || set.has("times") || set.has("time") || set.has("last") || set.has("hour");
+  if (hasEndTimes) {
+    ["hour", "judgment", "resurrection", "qiyamah", "akhirah", "hereafter", "last", "day"].forEach((k) => set.add(k));
+  }
+  return Array.from(set);
+}
+
+function buildFullTextQuery(keywords: string[]): string {
+  const lower = keywords.map((k) => k.toLowerCase());
+  const isEndTimesTopic = lower.includes("end") || lower.includes("times") || lower.includes("time") || lower.includes("qiyamah") || lower.includes("akhirah");
+
+  if (isEndTimesTopic) {
+    // Focus on strong anchor terms so we don't match arbitrary "time" mentions.
+    const anchors = [
+      "hour",
+      "the hour",
+      "judgment",
+      "day of judgment",
+      "resurrection",
+      "day of resurrection",
+      "hereafter",
+      "akhirah",
+      "qiyamah",
+    ];
+    return anchors.map((w) => `(${w})`).join(" OR ");
+  }
+
+  const expanded = expandTopicKeywords(keywords)
+    .map((k) => escapeLuceneTerm(k))
+    .filter(Boolean);
+  const uniq: string[] = [];
+  for (const w of expanded) {
+    if (!uniq.includes(w)) uniq.push(w);
+    if (uniq.length >= 10) break;
+  }
+  // OR query improves recall for short topic prompts ("end of times")
+  return uniq.map((w) => `(${w})`).join(" OR ");
+}
+
 async function runCypher<T>(cypher: string, params: Record<string, unknown> = {}): Promise<T[]> {
   const session = neo4jDriver.session({ defaultAccessMode: neo4j.session.READ });
   try {
@@ -26,6 +73,32 @@ async function runCypher<T>(cypher: string, params: Record<string, unknown> = {}
   }
 }
 
+async function runCypherWrite(cypher: string, params: Record<string, unknown> = {}): Promise<void> {
+  const session = neo4jDriver.session({ defaultAccessMode: neo4j.session.WRITE });
+  try {
+    await session.executeWrite((tx) => tx.run(cypher, params));
+  } finally {
+    await session.close();
+  }
+}
+
+async function ensureFullTextIndexes(): Promise<void> {
+  if (fullTextIndexesEnsured) return;
+  try {
+    await runCypherWrite(
+      "CREATE FULLTEXT INDEX verseEnglish IF NOT EXISTS FOR (v:Verse) ON EACH [v.english]",
+    );
+    await runCypherWrite(
+      "CREATE FULLTEXT INDEX tafsirText IF NOT EXISTS FOR (t:TafsirSegment) ON EACH [t.text]",
+    );
+    await runCypherWrite(
+      "CREATE FULLTEXT INDEX hadithText IF NOT EXISTS FOR (h:Hadith) ON EACH [h.text]",
+    );
+  } finally {
+    fullTextIndexesEnsured = true;
+  }
+}
+
 async function searchTopicInNeo4j(params: { keywords: string[] }): Promise<{
   verses: Array<{ id: string; surah: number; ayah: number; english: string }>;
   tafsir: Array<{ id: string; verseId: string; source?: string; author?: string; text: string }>;
@@ -33,6 +106,106 @@ async function searchTopicInNeo4j(params: { keywords: string[] }): Promise<{
 }> {
   const keywords = params.keywords.map((k) => k.toLowerCase()).filter(Boolean);
   if (keywords.length === 0) return { verses: [], tafsir: [], hadith: [] };
+
+  const q = buildFullTextQuery(keywords);
+  const isEndTimesTopic = keywords.includes("end") || keywords.includes("times") || keywords.includes("time") || keywords.includes("qiyamah") || keywords.includes("akhirah");
+  const endTimesAnchors = ["hour", "judgment", "resurrection", "hereafter", "akhirah", "qiyamah"];
+
+  await ensureFullTextIndexes();
+
+  try {
+    const verseRows = await runCypher<{
+      id: string;
+      surah: unknown;
+      ayah: unknown;
+      english: string | null;
+      score: number;
+    }>(
+      `CALL db.index.fulltext.queryNodes('verseEnglish', $q) YIELD node, score
+       RETURN node.id AS id, node.surah AS surah, node.ayah AS ayah, node.english AS english, score AS score
+       ORDER BY score DESC
+       LIMIT 5`,
+      { q },
+    );
+
+    const verses = verseRows
+      .filter((r) => r?.english)
+      .map((r) => {
+        const surah = integerToNumber(r.surah, 0);
+        const ayah = integerToNumber(r.ayah, 0);
+        const rawId = String(r.id ?? "");
+        const normalizedId = rawId.startsWith("Q:") && rawId.split(":").length >= 3 ? rawId : `Q:${surah}:${ayah}`;
+        return {
+          id: normalizedId,
+          surah,
+          ayah,
+          english: String(r.english ?? ""),
+        };
+      })
+      .filter((v) => v.english.length > 0 && v.surah > 0 && v.ayah > 0)
+      .filter((v) => {
+        if (!isEndTimesTopic) return true;
+        const t = v.english.toLowerCase();
+        return endTimesAnchors.some((a) => t.includes(a));
+      });
+
+    const tafsirRows = await runCypher<{
+      id: string;
+      verseId: string;
+      source: string | null;
+      author: string | null;
+      text: string | null;
+      score: number;
+    }>(
+      `CALL db.index.fulltext.queryNodes('tafsirText', $q) YIELD node, score
+       WITH node, score
+       MATCH (node)-[:EXPLAINS]->(v:Verse)
+       RETURN node.id AS id, v.id AS verseId, node.source AS source, node.author AS author, node.text AS text, score AS score
+       ORDER BY score DESC
+       LIMIT 3`,
+      { q },
+    );
+
+    const tafsir = tafsirRows
+      .filter((r) => r?.id && r?.verseId)
+      .map((r) => ({
+        id: String(r.id),
+        verseId: String(r.verseId),
+        source: r.source ? String(r.source) : undefined,
+        author: r.author ? String(r.author) : undefined,
+        text: String(r.text ?? ""),
+      }))
+      .filter((t) => t.text.length > 0);
+
+    // If we already have verse hits, de-prioritize hadith to avoid drifting away from "verse about ..."
+    const hadithRows = verses.length
+      ? []
+      : await runCypher<{
+          id: string;
+          collection: string | null;
+          text: string | null;
+          score: number;
+        }>(
+          `CALL db.index.fulltext.queryNodes('hadithText', $q) YIELD node, score
+           RETURN node.id AS id, node.collection AS collection, node.text AS text, score AS score
+           ORDER BY score DESC
+           LIMIT 2`,
+          { q },
+        );
+
+    const hadith = hadithRows
+      .filter((r) => r?.id)
+      .map((r) => ({
+        id: String(r.id),
+        collection: r.collection ? String(r.collection) : undefined,
+        text: String(r.text ?? ""),
+      }))
+      .filter((h) => h.text.length > 0);
+
+    return { verses, tafsir, hadith };
+  } catch {
+    // fall back to simple CONTAINS search if full-text indexes are unavailable
+  }
 
   const verseRows = await runCypher<{
     id: string;
@@ -256,6 +429,7 @@ function isReligiousQuestion(text: string): boolean {
     "ayahs",
     "surah",
     "tafsir",
+    "tafseer",
     "hadith",
     "allah",
     "islam",
@@ -268,6 +442,11 @@ function isReligiousQuestion(text: string): boolean {
     "hajj",
   ];
   return keywords.some((k) => t.includes(k));
+}
+
+function isTafsirRequested(text: string): boolean {
+  const t = normalizeQuestion(text);
+  return t.includes("tafsir") || t.includes("tafseer") || t.includes("tafsir ") || t.includes("from tafsir") || t.includes("from tafseer");
 }
 
 function isRandomVerseRequest(text: string): boolean {
@@ -411,6 +590,40 @@ type VerseContext = {
   }>;
 };
 
+function formatTafsirOnlyReply(ctx: VerseContext): string {
+  const truncate = (value: string, max: number) => (value.length > max ? `${value.slice(0, max)}…` : value);
+  const lines: string[] = [];
+
+  lines.push("Verse(s):");
+  if (ctx.english) {
+    lines.push(`- ${ctx.verseId} (${ctx.surah}:${ctx.ayah}): ${truncate(ctx.english, 450)}`);
+  } else {
+    lines.push(`- ${ctx.verseId} (${ctx.surah}:${ctx.ayah})`);
+  }
+
+  if (ctx.tafsir.length) {
+    lines.push("");
+    lines.push("Explanation:");
+    for (const t of ctx.tafsir.slice(0, 1)) {
+      const meta = [t.source, t.author].filter(Boolean).join(" | ");
+      lines.push(`${meta ? `${meta}: ` : ""}${truncate(t.text, 900)}`);
+    }
+  } else {
+    lines.push("");
+    lines.push("Explanation:");
+    lines.push("No tafsir segment found for this verse in Neo4j yet.");
+  }
+
+  lines.push("");
+  lines.push("Sources:");
+  lines.push(`- ${ctx.verseId}`);
+  for (const t of ctx.tafsir.slice(0, 1)) {
+    lines.push(`- ${t.id}`);
+  }
+
+  return lines.join("\n");
+}
+
 function extractFirstVerseRef(text: string): { surah: number; ayah: number } | null {
   const match = text.match(/\b(\d{1,3})\s*:\s*(\d{1,3})\b/);
   if (!match) return null;
@@ -527,6 +740,15 @@ export async function POST(req: Request) {
     });
   }
 
+  const verseRef = extractFirstVerseRef(message);
+
+  if (!verseRef && isTafsirRequested(message)) {
+    return NextResponse.json({
+      reply:
+        "Tell me the verse reference you want tafsir for (e.g., 'Explain 112:1 from tafseer').",
+    });
+  }
+
   if (isRandomVerseRequest(message)) {
     const verse = await getRandomVerseFromNeo4j();
     if (!verse) {
@@ -565,8 +787,6 @@ export async function POST(req: Request) {
     });
   }
 
-  const verseRef = extractFirstVerseRef(message);
-
   if (!verseRef && isTopicVerseRequest(message)) {
     const keywords = extractTopicKeywords(message);
     const found = await searchTopicInNeo4j({ keywords });
@@ -581,7 +801,7 @@ export async function POST(req: Request) {
 
     return callOllama({
       system:
-        "Use only the provided Neo4j context. Answer briefly with hikmah. Include 1-3 verses if available. End with 'Sources:' listing node ids like Q:.., tafsir:.., M:..",
+        "Use only the provided Neo4j context. Reply naturally and briefly. Format exactly as:\n\nVerse(s):\n- ...\n\nExplanation:\n...\n\nSources:\n- Q:..\n- tafsir:..\n- M:..\n\nDo not invent citations or verses.",
       user: `User question: ${message}\n\nContext (from Neo4j):\n${topicContext}`,
       timeoutMs: 60_000,
       options: { num_ctx: 1024, num_predict: 160, temperature: 0.2 },
@@ -589,6 +809,11 @@ export async function POST(req: Request) {
   }
   const verseContext = verseRef ? await fetchVerseContext(verseRef) : null;
   const contextBlock = verseContext ? formatVerseContext(verseContext) : "";
+
+  // For verse questions, prefer returning the tafsir directly (fast + grounded) to avoid Ollama timeouts.
+  if (verseContext && (isTafsirRequested(message) || verseContext.tafsir.length > 0)) {
+    return NextResponse.json({ reply: formatTafsirOnlyReply(verseContext) });
+  }
 
   if (!contextBlock) {
     return NextResponse.json({
@@ -604,7 +829,7 @@ export async function POST(req: Request) {
 
   return callOllama({
     system:
-      "Use only the provided Neo4j context. Answer with hikmah (gentle, clear). End with 'Sources:' listing node ids like Q:112:1 and tafsir:...",
+      "Use only the provided Neo4j context. Reply naturally (gentle, clear). Format exactly as:\n\nVerse(s):\n- ...\n\nExplanation:\n...\n\nSources:\n- Q:..\n- tafsir:..\n\nDo not invent citations or verses.",
     user: userPrompt,
     timeoutMs: 60_000,
     options: { num_ctx: 1024, num_predict: 140, temperature: 0.2 },
