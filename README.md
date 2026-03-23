@@ -40,6 +40,26 @@ Bolt / driver connection:
 neo4j://localhost:7687
 ```
 
+## Ollama (local LLM via Docker)
+
+Start Ollama:
+
+```bash
+docker compose up -d ollama
+```
+
+Pull a model (example):
+
+```bash
+docker compose exec ollama ollama pull llama3.1:8b
+```
+
+Ollama API:
+
+```text
+http://localhost:11434
+```
+
 Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
 
 You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.

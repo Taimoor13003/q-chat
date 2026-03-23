@@ -16,8 +16,11 @@ if [[ ! -f "$ENV_FILE" ]]; then
   fi
 fi
 
-echo "Starting Neo4j (docker compose)..."
-docker compose --env-file "$ENV_FILE" up -d
+echo "Starting services (docker compose)..."
+docker compose --env-file "$ENV_FILE" up -d ollama
+docker compose --env-file "$ENV_FILE" run --rm ollama-pull
+docker compose --env-file "$ENV_FILE" up -d neo4j
 
 echo "Neo4j Browser: http://localhost:7474"
 echo "Bolt URI: neo4j://localhost:7687"
+echo "Ollama: http://localhost:11434"
