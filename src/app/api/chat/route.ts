@@ -46,6 +46,17 @@ function isTafsirDiscoveryQuestion(text: string): boolean {
 
 function integerToNumber(value: unknown, fallback: number): number {
   if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (value && typeof value === "object" && "toNumber" in value) {
+    const maybeToNumber = (value as { toNumber?: unknown }).toNumber;
+    if (typeof maybeToNumber === "function") {
+      try {
+        const n = maybeToNumber.call(value) as unknown;
+        return typeof n === "number" && Number.isFinite(n) ? n : fallback;
+      } catch {
+        return fallback;
+      }
+    }
+  }
   if (neo4j.isInt(value)) {
     const intVal = value as Integer;
     return neo4j.integer.inSafeRange(intVal) ? intVal.toNumber() : fallback;
@@ -177,19 +188,19 @@ function formatVerseContext(ctx: VerseContext): string {
   const truncate = (value: string, max: number) =>
     value.length > max ? `${value.slice(0, max)}…` : value;
 
-  if (ctx.arabic) parts.push(`Arabic: ${truncate(ctx.arabic, 800)}`);
-  if (ctx.english) parts.push(`English: ${truncate(ctx.english, 800)}`);
+  if (ctx.arabic) parts.push(`Arabic: ${truncate(ctx.arabic, 250)}`);
+  if (ctx.english) parts.push(`English: ${truncate(ctx.english, 500)}`);
 
   if (ctx.tafsir.length) {
     parts.push("Tafsir segments:");
-    for (const t of ctx.tafsir.slice(0, 3)) {
+    for (const t of ctx.tafsir.slice(0, 1)) {
       const meta = [t.source, t.author].filter(Boolean).join(" | ");
-      parts.push(`- ${t.id}${meta ? ` (${meta})` : ""}: ${truncate(t.text, 1200)}`);
+      parts.push(`- ${t.id}${meta ? ` (${meta})` : ""}: ${truncate(t.text, 700)}`);
     }
   }
 
   const joined = parts.join("\n");
-  return joined.length > 6000 ? `${joined.slice(0, 6000)}…` : joined;
+  return joined.length > 2500 ? `${joined.slice(0, 2500)}…` : joined;
 }
 
 export async function POST(req: Request) {
@@ -246,29 +257,54 @@ export async function POST(req: Request) {
       : message;
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 25_000);
+  const timeout = setTimeout(() => controller.abort(), 60_000);
 
-  const res = await fetch(`${ollamaHost.replace(/\/$/, "")}/api/chat`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-    },
-    signal: controller.signal,
-    body: JSON.stringify({
-      model,
-      stream: false,
-      messages: [
-        {
-          role: "system",
-          content:
-            "You are a Quran-grounded assistant. Answer with hikmah: gentle, clear, non-judgmental. Use only the provided Neo4j context. Always cite node ids like Q:2:255 and tafsir:... in a 'Sources:' section. If the context is insufficient, say so and ask for the exact verse reference.",
+  let res: Response;
+  try {
+    res = await fetch(`${ollamaHost.replace(/\/$/, "")}/api/chat`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model,
+        stream: false,
+        options: {
+          num_ctx: 1024,
+          num_predict: 140,
+          temperature: 0.2,
         },
-        { role: "user", content: userPrompt },
-      ],
-    }),
-  });
+        messages: [
+          {
+            role: "system",
+            content:
+              "Use only the provided Neo4j context. Answer with hikmah (gentle, clear). End with 'Sources:' listing node ids like Q:112:1 and tafsir:...",
+          },
+          { role: "user", content: userPrompt },
+        ],
+      }),
+    });
+  } catch (err) {
+    const name = err && typeof err === "object" && "name" in err ? String((err as { name?: unknown }).name) : "";
+    if (name === "AbortError") {
+      return NextResponse.json(
+        {
+          reply:
+            "The local model timed out. Here is the retrieved Neo4j context so you can verify grounding (and you can retry):\n\n" +
+            contextBlock +
+            "\n\nSources:\n" +
+            (verseContext ? `- ${verseContext.verseId}` : ""),
+        },
+        { status: 504 },
+      );
+    }
 
-  clearTimeout(timeout);
+    const msg = err && typeof err === "object" && "message" in err ? String((err as { message?: unknown }).message) : String(err);
+    return NextResponse.json({ reply: `Ollama request error. ${msg}` }, { status: 500 });
+  } finally {
+    clearTimeout(timeout);
+  }
 
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
