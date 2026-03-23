@@ -8,6 +8,19 @@ type ChatMessage = {
   content: string;
 };
 
+function getErrorMessage(err: unknown): string {
+  if (typeof err === "string") return err;
+  if (err && typeof err === "object" && "message" in err) {
+    const maybeMessage = (err as { message?: unknown }).message;
+    if (typeof maybeMessage === "string") return maybeMessage;
+  }
+  try {
+    return JSON.stringify(err);
+  } catch {
+    return "Unknown error";
+  }
+}
+
 export default function ChatPage() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
@@ -32,14 +45,19 @@ export default function ChatPage() {
       });
 
       if (!res.ok) {
-        const errText = await res.text();
+        const errText = await res.text().catch(() => "");
         throw new Error(errText || `Request failed with status ${res.status}`);
       }
 
-      const data = (await res.json()) as { reply: string };
-      setMessages((prev) => [...prev, { role: "assistant", content: data.reply }]);
+      const data = (await res.json().catch(async () => {
+        const raw = await res.text().catch(() => "");
+        return { reply: raw };
+      })) as { reply?: unknown };
+
+      const reply = typeof data.reply === "string" ? data.reply : "";
+      setMessages((prev) => [...prev, { role: "assistant", content: reply }]);
     } catch (e) {
-      const msg = e instanceof Error ? e.message : "Unknown error";
+      const msg = getErrorMessage(e);
       setMessages((prev) => [...prev, { role: "assistant", content: `Error: ${msg}` }]);
     } finally {
       setIsSending(false);
@@ -87,6 +105,12 @@ export default function ChatPage() {
               </div>
             ))
           )}
+
+          {isSending ? (
+            <div className="mr-auto w-fit max-w-[85%] rounded-2xl bg-zinc-100 px-4 py-3 text-sm text-zinc-900 dark:bg-zinc-900 dark:text-zinc-50">
+              <span className="animate-pulse">Thinking</span>
+            </div>
+          ) : null}
         </div>
 
         <div className="mt-4 rounded-2xl border border-zinc-200 bg-white p-3 dark:border-zinc-800 dark:bg-zinc-950">

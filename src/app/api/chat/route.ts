@@ -44,12 +44,25 @@ function isTafsirDiscoveryQuestion(text: string): boolean {
   return t.includes("tafsir") && (t.includes("know") || t.includes("have") || t.includes("which") || t.includes("any"));
 }
 
+function integerToNumber(value: unknown, fallback: number): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (neo4j.isInt(value)) {
+    const intVal = value as Integer;
+    return neo4j.integer.inSafeRange(intVal) ? intVal.toNumber() : fallback;
+  }
+  if (typeof value === "string") {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  }
+  return fallback;
+}
+
 async function getVerseCountFromNeo4j(): Promise<number> {
   const rows = await runCypher<{ count: Integer }>(
     "MATCH (v:Verse) RETURN count(v) AS count",
   );
   const value = rows[0]?.count;
-  return value && neo4j.integer.inSafeRange(value) ? value.toNumber() : 0;
+  return integerToNumber(value, 0);
 }
 
 async function getTafsirSourcesFromNeo4j(): Promise<Array<{ source: string; author: string; count: number }>> {
@@ -61,7 +74,7 @@ async function getTafsirSourcesFromNeo4j(): Promise<Array<{ source: string; auth
     .map((r) => ({
       source: String(r.source ?? "Unknown"),
       author: String(r.author ?? "Unknown"),
-      count: r.count && neo4j.integer.inSafeRange(r.count) ? r.count.toNumber() : 0,
+      count: integerToNumber(r.count, 0),
     }))
     .filter((r) => r.source.length > 0);
 }
@@ -119,8 +132,8 @@ async function fetchVerseContext(params: {
 
     const verseProps = verseNode.properties as {
       id?: string;
-      surah?: Integer;
-      ayah?: Integer;
+      surah?: unknown;
+      ayah?: unknown;
       arabic?: string;
       english?: string;
     };
@@ -146,14 +159,8 @@ async function fetchVerseContext(params: {
 
     return {
       verseId: String(verseProps.id ?? verseId),
-      surah:
-        verseProps.surah && neo4j.integer.inSafeRange(verseProps.surah)
-          ? verseProps.surah.toNumber()
-          : params.surah,
-      ayah:
-        verseProps.ayah && neo4j.integer.inSafeRange(verseProps.ayah)
-          ? verseProps.ayah.toNumber()
-          : params.ayah,
+      surah: integerToNumber(verseProps.surah, params.surah),
+      ayah: integerToNumber(verseProps.ayah, params.ayah),
       arabic: verseProps.arabic ? String(verseProps.arabic) : undefined,
       english: verseProps.english ? String(verseProps.english) : undefined,
       tafsir,
@@ -166,18 +173,23 @@ async function fetchVerseContext(params: {
 function formatVerseContext(ctx: VerseContext): string {
   const parts: string[] = [];
   parts.push(`Verse ${ctx.verseId} (${ctx.surah}:${ctx.ayah})`);
-  if (ctx.arabic) parts.push(`Arabic: ${ctx.arabic}`);
-  if (ctx.english) parts.push(`English: ${ctx.english}`);
+
+  const truncate = (value: string, max: number) =>
+    value.length > max ? `${value.slice(0, max)}…` : value;
+
+  if (ctx.arabic) parts.push(`Arabic: ${truncate(ctx.arabic, 800)}`);
+  if (ctx.english) parts.push(`English: ${truncate(ctx.english, 800)}`);
 
   if (ctx.tafsir.length) {
     parts.push("Tafsir segments:");
     for (const t of ctx.tafsir.slice(0, 3)) {
       const meta = [t.source, t.author].filter(Boolean).join(" | ");
-      parts.push(`- ${t.id}${meta ? ` (${meta})` : ""}: ${t.text}`);
+      parts.push(`- ${t.id}${meta ? ` (${meta})` : ""}: ${truncate(t.text, 1200)}`);
     }
   }
 
-  return parts.join("\n");
+  const joined = parts.join("\n");
+  return joined.length > 6000 ? `${joined.slice(0, 6000)}…` : joined;
 }
 
 export async function POST(req: Request) {
@@ -233,11 +245,15 @@ export async function POST(req: Request) {
       ? `User question: ${message}\n\nContext (from Neo4j):\n${contextBlock}`
       : message;
 
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 25_000);
+
   const res = await fetch(`${ollamaHost.replace(/\/$/, "")}/api/chat`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
     },
+    signal: controller.signal,
     body: JSON.stringify({
       model,
       stream: false,
@@ -251,6 +267,8 @@ export async function POST(req: Request) {
       ],
     }),
   });
+
+  clearTimeout(timeout);
 
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
