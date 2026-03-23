@@ -26,8 +26,141 @@ async function runCypher<T>(cypher: string, params: Record<string, unknown> = {}
   }
 }
 
+async function getRandomVerseFromNeo4j(): Promise<{
+  id: string;
+  surah: number;
+  ayah: number;
+  english: string;
+} | null> {
+  const rows = await runCypher<{
+    id: string;
+    surah: unknown;
+    ayah: unknown;
+    english: string | null;
+  }>(
+    "MATCH (v:Verse) WITH v ORDER BY rand() LIMIT 1 RETURN v.id AS id, v.surah AS surah, v.ayah AS ayah, v.english AS english",
+  );
+
+  const row = rows[0];
+  if (!row?.id) return null;
+  return {
+    id: String(row.id),
+    surah: integerToNumber(row.surah, 0),
+    ayah: integerToNumber(row.ayah, 0),
+    english: String(row.english ?? ""),
+  };
+}
+
+async function callOllama(params: {
+  system: string;
+  user: string;
+  timeoutMs: number;
+  options: { num_ctx: number; num_predict: number; temperature: number };
+}): Promise<NextResponse> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), params.timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(`${OLLAMA_HOST.replace(/\/$/, "")}/api/chat`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: OLLAMA_MODEL,
+        stream: false,
+        options: params.options,
+        messages: [
+          { role: "system", content: params.system },
+          { role: "user", content: params.user },
+        ],
+      }),
+    });
+  } catch (err) {
+    const name = err && typeof err === "object" && "name" in err ? String((err as { name?: unknown }).name) : "";
+    if (name === "AbortError") {
+      return NextResponse.json(
+        { reply: "The local model timed out. Please try again." },
+        { status: 504 },
+      );
+    }
+    const msg = err && typeof err === "object" && "message" in err ? String((err as { message?: unknown }).message) : String(err);
+    return NextResponse.json({ reply: `Ollama request error. ${msg}` }, { status: 500 });
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    return NextResponse.json(
+      {
+        reply:
+          `Ollama request failed (${res.status}). ${errText}` +
+          `\n\nHost: ${OLLAMA_HOST}` +
+          `\nModel: ${OLLAMA_MODEL}`,
+      },
+      { status: 500 },
+    );
+  }
+
+  const data = (await res.json()) as { message?: { content?: string } };
+  const reply = data.message?.content?.trim() ?? "";
+  return NextResponse.json({ reply });
+}
+
 function normalizeQuestion(text: string): string {
   return text.trim().toLowerCase();
+}
+
+function isGreetingOrSmallTalk(text: string): boolean {
+  const t = normalizeQuestion(text);
+  if (t.length <= 3) return true;
+  return (
+    t === "hi" ||
+    t === "hello" ||
+    t === "hey" ||
+    t === "salam" ||
+    t === "assalamualaikum" ||
+    t === "as-salamu alaykum" ||
+    t.startsWith("hi ") ||
+    t.startsWith("hello ") ||
+    t.startsWith("hey ")
+  );
+}
+
+function isReligiousQuestion(text: string): boolean {
+  const t = normalizeQuestion(text);
+  const keywords = [
+    "quran",
+    "verse",
+    "verses",
+    "ayah",
+    "ayahs",
+    "surah",
+    "tafsir",
+    "hadith",
+    "allah",
+    "islam",
+    "deen",
+    "dua",
+    "salah",
+    "prayer",
+    "ramadan",
+    "zakat",
+    "hajj",
+  ];
+  return keywords.some((k) => t.includes(k));
+}
+
+function isRandomVerseRequest(text: string): boolean {
+  const t = normalizeQuestion(text);
+  return (
+    (t.includes("random") || t.includes("any") || t.includes("give me") || t.includes("tell me") || t.includes("share")) &&
+    (t.includes("verse") || t.includes("ayah")) &&
+    (t.includes("quran") || t.includes("quranic"))
+  );
 }
 
 function isVerseCountQuestion(text: string): boolean {
@@ -211,8 +344,26 @@ export async function POST(req: Request) {
     return NextResponse.json({ reply: "" }, { status: 400 });
   }
 
-  const ollamaHost = OLLAMA_HOST;
-  const model = OLLAMA_MODEL;
+  if (isGreetingOrSmallTalk(message) || !isReligiousQuestion(message)) {
+    return callOllama({
+      system: "You are a friendly assistant. Reply briefly.",
+      user: message,
+      timeoutMs: 10_000,
+      options: { num_ctx: 512, num_predict: 60, temperature: 0.3 },
+    });
+  }
+
+  if (isRandomVerseRequest(message)) {
+    const verse = await getRandomVerseFromNeo4j();
+    if (!verse) {
+      return NextResponse.json({ reply: "I couldn't retrieve a verse from Neo4j." }, { status: 500 });
+    }
+
+    return NextResponse.json({
+      reply:
+        `${verse.english}\n\nSources:\n- ${verse.id} (${verse.surah}:${verse.ayah})`,
+    });
+  }
 
   if (isVerseCountQuestion(message)) {
     const count = await getVerseCountFromNeo4j();
@@ -256,74 +407,11 @@ export async function POST(req: Request) {
       ? `User question: ${message}\n\nContext (from Neo4j):\n${contextBlock}`
       : message;
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 60_000);
-
-  let res: Response;
-  try {
-    res = await fetch(`${ollamaHost.replace(/\/$/, "")}/api/chat`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-      },
-      signal: controller.signal,
-      body: JSON.stringify({
-        model,
-        stream: false,
-        options: {
-          num_ctx: 1024,
-          num_predict: 140,
-          temperature: 0.2,
-        },
-        messages: [
-          {
-            role: "system",
-            content:
-              "Use only the provided Neo4j context. Answer with hikmah (gentle, clear). End with 'Sources:' listing node ids like Q:112:1 and tafsir:...",
-          },
-          { role: "user", content: userPrompt },
-        ],
-      }),
-    });
-  } catch (err) {
-    const name = err && typeof err === "object" && "name" in err ? String((err as { name?: unknown }).name) : "";
-    if (name === "AbortError") {
-      return NextResponse.json(
-        {
-          reply:
-            "The local model timed out. Here is the retrieved Neo4j context so you can verify grounding (and you can retry):\n\n" +
-            contextBlock +
-            "\n\nSources:\n" +
-            (verseContext ? `- ${verseContext.verseId}` : ""),
-        },
-        { status: 504 },
-      );
-    }
-
-    const msg = err && typeof err === "object" && "message" in err ? String((err as { message?: unknown }).message) : String(err);
-    return NextResponse.json({ reply: `Ollama request error. ${msg}` }, { status: 500 });
-  } finally {
-    clearTimeout(timeout);
-  }
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    return NextResponse.json(
-      {
-        reply:
-          `Ollama request failed (${res.status}). ${errText}` +
-          `\n\nMake sure Ollama is running and the model is pulled.` +
-          `\nHost: ${ollamaHost}` +
-          `\nModel: ${model}`,
-      },
-      { status: 500 },
-    );
-  }
-
-  const data = (await res.json()) as {
-    message?: { content?: string };
-  };
-
-  const reply = data.message?.content?.trim() ?? "";
-  return NextResponse.json({ reply });
+  return callOllama({
+    system:
+      "Use only the provided Neo4j context. Answer with hikmah (gentle, clear). End with 'Sources:' listing node ids like Q:112:1 and tafsir:...",
+    user: userPrompt,
+    timeoutMs: 60_000,
+    options: { num_ctx: 1024, num_predict: 140, temperature: 0.2 },
+  });
 }
