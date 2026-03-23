@@ -14,6 +14,32 @@ pnpm dev
 bun dev
 ```
 
+## Neo4j (local via Docker)
+
+Start Neo4j:
+
+```bash
+docker compose --env-file neo4j.env up -d
+```
+
+First-time setup:
+
+```bash
+cp neo4j.env.example neo4j.env
+```
+
+Neo4j Browser:
+
+```text
+http://localhost:7474
+```
+
+Bolt / driver connection:
+
+```text
+neo4j://localhost:7687
+```
+
 Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
 
 You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.

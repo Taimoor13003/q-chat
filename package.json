@@ -6,12 +6,14 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "ingest:neo4j": "node scripts/ingest-neo4j.mjs"
   },
   "dependencies": {
     "next": "16.1.4",
     "react": "19.2.3",
-    "react-dom": "19.2.3"
+    "react-dom": "19.2.3",
+    "neo4j-driver": "^5.28.2"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",
