@@ -1,7 +1,184 @@
 import { NextResponse } from "next/server";
+import neo4j, { type Integer, type Node } from "neo4j-driver";
 
 const OLLAMA_HOST = "http://localhost:11434";
 const OLLAMA_MODEL = "qwen2.5:3b";
+
+const NEO4J_URI = "neo4j://localhost:7687";
+const NEO4J_USER = "neo4j";
+const NEO4J_PASSWORD = "neo4jpassword";
+
+const neo4jDriver = neo4j.driver(
+  NEO4J_URI,
+  neo4j.auth.basic(NEO4J_USER, NEO4J_PASSWORD),
+  {
+    maxConnectionPoolSize: 50,
+  },
+);
+
+async function runCypher<T>(cypher: string, params: Record<string, unknown> = {}): Promise<T[]> {
+  const session = neo4jDriver.session({ defaultAccessMode: neo4j.session.READ });
+  try {
+    const result = await session.executeRead((tx) => tx.run(cypher, params));
+    return result.records.map((r) => r.toObject() as T);
+  } finally {
+    await session.close();
+  }
+}
+
+function normalizeQuestion(text: string): string {
+  return text.trim().toLowerCase();
+}
+
+function isVerseCountQuestion(text: string): boolean {
+  const t = normalizeQuestion(text);
+  return (
+    (t.includes("how many") || t.includes("total")) &&
+    (t.includes("verse") || t.includes("verses") || t.includes("ayah") || t.includes("ayahs")) &&
+    t.includes("quran")
+  );
+}
+
+function isTafsirDiscoveryQuestion(text: string): boolean {
+  const t = normalizeQuestion(text);
+  return t.includes("tafsir") && (t.includes("know") || t.includes("have") || t.includes("which") || t.includes("any"));
+}
+
+async function getVerseCountFromNeo4j(): Promise<number> {
+  const rows = await runCypher<{ count: Integer }>(
+    "MATCH (v:Verse) RETURN count(v) AS count",
+  );
+  const value = rows[0]?.count;
+  return value && neo4j.integer.inSafeRange(value) ? value.toNumber() : 0;
+}
+
+async function getTafsirSourcesFromNeo4j(): Promise<Array<{ source: string; author: string; count: number }>> {
+  const rows = await runCypher<{ source: string | null; author: string | null; count: Integer }>(
+    "MATCH (t:TafsirSegment) RETURN t.source AS source, t.author AS author, count(t) AS count ORDER BY count DESC",
+  );
+
+  return rows
+    .map((r) => ({
+      source: String(r.source ?? "Unknown"),
+      author: String(r.author ?? "Unknown"),
+      count: r.count && neo4j.integer.inSafeRange(r.count) ? r.count.toNumber() : 0,
+    }))
+    .filter((r) => r.source.length > 0);
+}
+
+type VerseContext = {
+  verseId: string;
+  surah: number;
+  ayah: number;
+  arabic?: string;
+  english?: string;
+  tafsir: Array<{
+    id: string;
+    source?: string;
+    author?: string;
+    text: string;
+  }>;
+};
+
+function extractFirstVerseRef(text: string): { surah: number; ayah: number } | null {
+  const match = text.match(/\b(\d{1,3})\s*:\s*(\d{1,3})\b/);
+  if (!match) return null;
+  const surah = Number(match[1]);
+  const ayah = Number(match[2]);
+  if (!Number.isFinite(surah) || !Number.isFinite(ayah)) return null;
+  if (surah < 1 || surah > 114) return null;
+  if (ayah < 1 || ayah > 300) return null;
+  return { surah, ayah };
+}
+
+async function fetchVerseContext(params: {
+  surah: number;
+  ayah: number;
+}): Promise<VerseContext | null> {
+  const verseId = `Q:${params.surah}:${params.ayah}`;
+  const session = neo4jDriver.session({ defaultAccessMode: neo4j.session.READ });
+  try {
+    const result = await session.executeRead(async (tx) =>
+      tx.run(
+        `MATCH (v:Verse {id: $verseId})
+         OPTIONAL MATCH (t:TafsirSegment)-[:EXPLAINS]->(v)
+         WITH v, collect(t) AS tafsirByRel
+         OPTIONAL MATCH (t2:TafsirSegment {surah: $surah})
+         WHERE t2.ayahStart <= $ayah AND t2.ayahEnd >= $ayah
+         WITH v, tafsirByRel, collect(t2) AS tafsirByRange
+         RETURN v AS verse,
+                (CASE WHEN size(tafsirByRel) > 0 THEN tafsirByRel ELSE tafsirByRange END) AS tafsir`,
+        { verseId, surah: params.surah, ayah: params.ayah },
+      ),
+    );
+
+    if (result.records.length === 0) return null;
+    const record = result.records[0];
+    const verseNode = record.get("verse") as Node;
+    if (!verseNode) return null;
+
+    const verseProps = verseNode.properties as {
+      id?: string;
+      surah?: Integer;
+      ayah?: Integer;
+      arabic?: string;
+      english?: string;
+    };
+
+    const tafsirNodes = (record.get("tafsir") as Node[]) ?? [];
+    const tafsir = tafsirNodes
+      .filter(Boolean)
+      .map((node) => {
+        const p = node.properties as {
+          id?: string;
+          text?: string;
+          source?: string;
+          author?: string;
+        };
+        return {
+          id: String(p.id ?? ""),
+          source: p.source ? String(p.source) : undefined,
+          author: p.author ? String(p.author) : undefined,
+          text: String(p.text ?? ""),
+        };
+      })
+      .filter((t) => t.id && t.text);
+
+    return {
+      verseId: String(verseProps.id ?? verseId),
+      surah:
+        verseProps.surah && neo4j.integer.inSafeRange(verseProps.surah)
+          ? verseProps.surah.toNumber()
+          : params.surah,
+      ayah:
+        verseProps.ayah && neo4j.integer.inSafeRange(verseProps.ayah)
+          ? verseProps.ayah.toNumber()
+          : params.ayah,
+      arabic: verseProps.arabic ? String(verseProps.arabic) : undefined,
+      english: verseProps.english ? String(verseProps.english) : undefined,
+      tafsir,
+    };
+  } finally {
+    await session.close();
+  }
+}
+
+function formatVerseContext(ctx: VerseContext): string {
+  const parts: string[] = [];
+  parts.push(`Verse ${ctx.verseId} (${ctx.surah}:${ctx.ayah})`);
+  if (ctx.arabic) parts.push(`Arabic: ${ctx.arabic}`);
+  if (ctx.english) parts.push(`English: ${ctx.english}`);
+
+  if (ctx.tafsir.length) {
+    parts.push("Tafsir segments:");
+    for (const t of ctx.tafsir.slice(0, 3)) {
+      const meta = [t.source, t.author].filter(Boolean).join(" | ");
+      parts.push(`- ${t.id}${meta ? ` (${meta})` : ""}: ${t.text}`);
+    }
+  }
+
+  return parts.join("\n");
+}
 
 export async function POST(req: Request) {
   const body = (await req.json().catch(() => ({}))) as { message?: string };
@@ -13,6 +190,48 @@ export async function POST(req: Request) {
 
   const ollamaHost = OLLAMA_HOST;
   const model = OLLAMA_MODEL;
+
+  if (isVerseCountQuestion(message)) {
+    const count = await getVerseCountFromNeo4j();
+    return NextResponse.json({ reply: `Neo4j count: The Quran has ${count} verses (ayahs). Source: MATCH (v:Verse) RETURN count(v).` });
+  }
+
+  if (isTafsirDiscoveryQuestion(message)) {
+    const sources = await getTafsirSourcesFromNeo4j();
+    if (sources.length === 0) {
+      return NextResponse.json({
+        reply: "I couldn't find any tafsir sources in the graph yet.",
+      });
+    }
+
+    const top = sources.slice(0, 10);
+    const formatted = top
+      .map((s) => `- ${s.source} — ${s.author} (segments: ${s.count})`)
+      .join("\n");
+
+    return NextResponse.json({
+      reply:
+        "Available tafsir sources in Neo4j (top):\n" +
+        formatted +
+        "\n\nAsk with a verse reference like 2:255 to get the relevant tafsir text with citations.",
+    });
+  }
+
+  const verseRef = extractFirstVerseRef(message);
+  const verseContext = verseRef ? await fetchVerseContext(verseRef) : null;
+  const contextBlock = verseContext ? formatVerseContext(verseContext) : "";
+
+  if (!contextBlock) {
+    return NextResponse.json({
+      reply:
+        "I can answer using the Quran/Tafsir data in Neo4j, but I need a verse reference to stay grounded. Please ask like: 'Explain 2:255' or 'What does 112:1 mean?'.",
+    });
+  }
+
+  const userPrompt =
+    contextBlock.length > 0
+      ? `User question: ${message}\n\nContext (from Neo4j):\n${contextBlock}`
+      : message;
 
   const res = await fetch(`${ollamaHost.replace(/\/$/, "")}/api/chat`, {
     method: "POST",
@@ -26,9 +245,9 @@ export async function POST(req: Request) {
         {
           role: "system",
           content:
-            "You are a helpful assistant. Keep answers concise. If you cite sources, clearly label them.",
+            "You are a Quran-grounded assistant. Answer with hikmah: gentle, clear, non-judgmental. Use only the provided Neo4j context. Always cite node ids like Q:2:255 and tafsir:... in a 'Sources:' section. If the context is insufficient, say so and ask for the exact verse reference.",
         },
-        { role: "user", content: message },
+        { role: "user", content: userPrompt },
       ],
     }),
   });
