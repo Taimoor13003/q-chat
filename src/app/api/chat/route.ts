@@ -26,6 +26,122 @@ async function runCypher<T>(cypher: string, params: Record<string, unknown> = {}
   }
 }
 
+async function searchTopicInNeo4j(params: { keywords: string[] }): Promise<{
+  verses: Array<{ id: string; surah: number; ayah: number; english: string }>;
+  tafsir: Array<{ id: string; verseId: string; source?: string; author?: string; text: string }>;
+  hadith: Array<{ id: string; collection?: string; text: string }>;
+}> {
+  const keywords = params.keywords.map((k) => k.toLowerCase()).filter(Boolean);
+  if (keywords.length === 0) return { verses: [], tafsir: [], hadith: [] };
+
+  const verseRows = await runCypher<{
+    id: string;
+    surah: unknown;
+    ayah: unknown;
+    english: string | null;
+  }>(
+    `MATCH (v:Verse)
+     WHERE ANY(k IN $keywords WHERE toLower(coalesce(v.english, '')) CONTAINS k)
+     RETURN v.id AS id, v.surah AS surah, v.ayah AS ayah, v.english AS english
+     LIMIT 5`,
+    { keywords },
+  );
+
+  const tafsirRows = await runCypher<{
+    id: string;
+    verseId: string;
+    source: string | null;
+    author: string | null;
+    text: string | null;
+  }>(
+    `MATCH (t:TafsirSegment)-[:EXPLAINS]->(v:Verse)
+     WHERE ANY(k IN $keywords WHERE toLower(coalesce(t.text, '')) CONTAINS k)
+     RETURN t.id AS id, v.id AS verseId, t.source AS source, t.author AS author, t.text AS text
+     LIMIT 3`,
+    { keywords },
+  );
+
+  const hadithRows = await runCypher<{
+    id: string;
+    collection: string | null;
+    text: string | null;
+  }>(
+    `MATCH (h:Hadith)
+     WHERE ANY(k IN $keywords WHERE toLower(coalesce(h.text, '')) CONTAINS k)
+     RETURN h.id AS id, h.collection AS collection, h.text AS text
+     LIMIT 2`,
+    { keywords },
+  );
+
+  const verses = verseRows
+    .filter((r) => r?.id)
+    .map((r) => ({
+      id: String(r.id),
+      surah: integerToNumber(r.surah, 0),
+      ayah: integerToNumber(r.ayah, 0),
+      english: String(r.english ?? ""),
+    }))
+    .filter((v) => v.english.length > 0);
+
+  const tafsir = tafsirRows
+    .filter((r) => r?.id && r?.verseId)
+    .map((r) => ({
+      id: String(r.id),
+      verseId: String(r.verseId),
+      source: r.source ? String(r.source) : undefined,
+      author: r.author ? String(r.author) : undefined,
+      text: String(r.text ?? ""),
+    }))
+    .filter((t) => t.text.length > 0);
+
+  const hadith = hadithRows
+    .filter((r) => r?.id)
+    .map((r) => ({
+      id: String(r.id),
+      collection: r.collection ? String(r.collection) : undefined,
+      text: String(r.text ?? ""),
+    }))
+    .filter((h) => h.text.length > 0);
+
+  return { verses, tafsir, hadith };
+}
+
+function formatTopicContext(params: {
+  keywords: string[];
+  verses: Array<{ id: string; surah: number; ayah: number; english: string }>;
+  tafsir: Array<{ id: string; verseId: string; source?: string; author?: string; text: string }>;
+  hadith: Array<{ id: string; collection?: string; text: string }>;
+}): string {
+  const truncate = (value: string, max: number) => (value.length > max ? `${value.slice(0, max)}…` : value);
+  const parts: string[] = [];
+  parts.push(`Topic keywords: ${params.keywords.join(", ")}`);
+
+  if (params.verses.length) {
+    parts.push("Verses:");
+    for (const v of params.verses.slice(0, 3)) {
+      parts.push(`- ${v.id} (${v.surah}:${v.ayah}): ${truncate(v.english, 350)}`);
+    }
+  }
+
+  if (params.tafsir.length) {
+    parts.push("Tafsir segments:");
+    for (const t of params.tafsir.slice(0, 2)) {
+      const meta = [t.source, t.author].filter(Boolean).join(" | ");
+      parts.push(`- ${t.id} -> ${t.verseId}${meta ? ` (${meta})` : ""}: ${truncate(t.text, 500)}`);
+    }
+  }
+
+  if (params.hadith.length) {
+    parts.push("Hadith:");
+    for (const h of params.hadith.slice(0, 1)) {
+      parts.push(`- ${h.id}${h.collection ? ` (${h.collection})` : ""}: ${truncate(h.text, 450)}`);
+    }
+  }
+
+  const joined = parts.join("\n");
+  return joined.length > 2400 ? `${joined.slice(0, 2400)}…` : joined;
+}
+
 async function getRandomVerseFromNeo4j(): Promise<{
   id: string;
   surah: number;
@@ -175,6 +291,64 @@ function isVerseCountQuestion(text: string): boolean {
 function isTafsirDiscoveryQuestion(text: string): boolean {
   const t = normalizeQuestion(text);
   return t.includes("tafsir") && (t.includes("know") || t.includes("have") || t.includes("which") || t.includes("any"));
+}
+
+function isTopicVerseRequest(text: string): boolean {
+  const t = normalizeQuestion(text);
+  return (
+    (t.includes("verse about") || t.includes("verses about") || t.includes("ayah about") || t.includes("ayahs about")) ||
+    ((t.includes("verse") || t.includes("ayah")) && (t.includes("about") || t.includes("regarding") || t.includes("on ")))
+  );
+}
+
+function extractTopicKeywords(text: string): string[] {
+  const t = normalizeQuestion(text)
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const stop = new Set([
+    "a",
+    "an",
+    "the",
+    "and",
+    "or",
+    "to",
+    "of",
+    "in",
+    "on",
+    "for",
+    "with",
+    "about",
+    "regarding",
+    "verse",
+    "verses",
+    "ayah",
+    "ayahs",
+    "quran",
+    "quranic",
+    "tell",
+    "me",
+    "give",
+    "show",
+    "please",
+    "explain",
+    "short",
+  ]);
+
+  const tokens = t
+    .split(" ")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .filter((w) => w.length >= 3)
+    .filter((w) => !stop.has(w));
+
+  const uniq: string[] = [];
+  for (const w of tokens) {
+    if (!uniq.includes(w)) uniq.push(w);
+    if (uniq.length >= 6) break;
+  }
+  return uniq;
 }
 
 function integerToNumber(value: unknown, fallback: number): number {
@@ -392,6 +566,27 @@ export async function POST(req: Request) {
   }
 
   const verseRef = extractFirstVerseRef(message);
+
+  if (!verseRef && isTopicVerseRequest(message)) {
+    const keywords = extractTopicKeywords(message);
+    const found = await searchTopicInNeo4j({ keywords });
+    const topicContext = formatTopicContext({ keywords, ...found });
+
+    if (found.verses.length === 0 && found.tafsir.length === 0 && found.hadith.length === 0) {
+      return NextResponse.json({
+        reply:
+          "I couldn't find a relevant verse/tafsir/hadith match in Neo4j for that topic. Try a different keyword (e.g., 'judgment', 'hour', 'resurrection') or ask with a verse reference like 2:255.",
+      });
+    }
+
+    return callOllama({
+      system:
+        "Use only the provided Neo4j context. Answer briefly with hikmah. Include 1-3 verses if available. End with 'Sources:' listing node ids like Q:.., tafsir:.., M:..",
+      user: `User question: ${message}\n\nContext (from Neo4j):\n${topicContext}`,
+      timeoutMs: 60_000,
+      options: { num_ctx: 1024, num_predict: 160, temperature: 0.2 },
+    });
+  }
   const verseContext = verseRef ? await fetchVerseContext(verseRef) : null;
   const contextBlock = verseContext ? formatVerseContext(verseContext) : "";
 
